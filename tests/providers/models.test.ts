@@ -139,6 +139,57 @@ test("an OpenRouter key is checked on its key endpoint, since its model list is 
   expect(asked).toBe(false);
 });
 
+const aimlapi = { id: "a", name: "AI/ML API", baseUrl: "https://api.aimlapi.com/v1", api: "chat_completions" as const, auth: "bearer" as const, header: "" };
+
+test("AI/ML API lists only its chat models that take tools, by catalog name", async () => {
+  const seen: string[] = [];
+  const models = await listProviderModels("custom:a", { endpoint: aimlapi, key: "aiml-test", request: async (url, init) => {
+    seen.push(`${url} ${new Headers(init?.headers).get("authorization")} ${init?.redirect}`);
+    return Response.json({ data: [
+      { id: "openai/gpt-4o-mini", type: "openai/chat-completions", capabilities: ["streaming", "tools", "vision"], info: { name: "GPT-4o mini" } },
+      { id: "google/gemini-3.8-flash", type: "openai/chat-completions", capabilities: ["tools"], info: { name: "Gemini 3.8 Flash" } },
+      { id: "some/chat-without-tools", type: "openai/chat-completions", capabilities: ["streaming"], info: { name: "No Tools" } },
+      { id: "flux/schnell", type: "openai/image-generations", info: { name: "Flux Schnell" } },
+      { id: "text-embedding-3-large", type: "openai/embeddings", info: { name: "Embedding" } },
+      { id: "claude-x", type: "anthropic/messages", capabilities: ["tools"], info: { name: "Claude via Messages" } },
+    ] });
+  } });
+  expect(models).toEqual([{ id: "google/gemini-3.8-flash", label: "Gemini 3.8 Flash" }, { id: "openai/gpt-4o-mini", label: "GPT-4o mini" }]);
+  expect(seen).toEqual(["https://api.aimlapi.com/v1/models?include=all Bearer aiml-test error"]);
+  // Another endpoint with the same catalog shape keeps every model it lists.
+  const other = await listProviderModels("custom:a", { endpoint: { ...aimlapi, baseUrl: "https://api.aimlapi.com.example.net/v1" }, key: "k",
+    request: async url => { expect(String(url)).toBe("https://api.aimlapi.com.example.net/v1/models"); return Response.json({ data: [{ id: "flux/schnell", type: "openai/image-generations" }] }); } });
+  expect(other).toEqual([{ id: "flux/schnell", label: "flux/schnell" }]);
+});
+
+test("an AI/ML API key is checked on its balance endpoint, and only on api.aimlapi.com", async () => {
+  const { checkEndpointKey, KeyRejectedError } = await import("../../src/providers/models");
+  const seen: string[] = [];
+  const bad = checkEndpointKey(aimlapi, "aiml-bad", async (url, init) => {
+    seen.push(`${url} ${new Headers(init?.headers).get("authorization")} ${init?.redirect}`);
+    return new Response("{}", { status: 401 });
+  });
+  await bad.catch(error => expect(error).toBeInstanceOf(KeyRejectedError));
+  await expect(bad).rejects.toThrow("AI/ML API rejected the API key.");
+  // Redirects are refused, so the key cannot be forwarded to another host.
+  expect(seen).toEqual(["https://api.aimlapi.com/v1/billing/balance Bearer aiml-bad error"]);
+  await checkEndpointKey(aimlapi, "aiml-good", async () => Response.json({ balance: 1 }));
+  // Lookalike hosts never receive the key.
+  for (const baseUrl of ["https://api.aimlapi.com.evil.example/v1", "https://evil-api.aimlapi.com.example/v1", "https://aimlapi.com.evil.example/v1", "https://notaimlapi.com/v1"]) {
+    let asked = false;
+    await checkEndpointKey({ ...aimlapi, baseUrl }, "k", async () => { asked = true; return new Response("", { status: 401 }); });
+    expect(asked).toBe(false);
+  }
+});
+
+test("AI/ML API is offered as a preset, with its brand mark", async () => {
+  const { PROVIDER_PRESETS, presetForUrl } = await import("../../web/src/provider-presets");
+  const { brandMarks } = await import("../../web/src/components/provider-brand-marks");
+  expect(PROVIDER_PRESETS).toContainEqual({ key: "aimlapi", brand: "aimlapi", label: "AI/ML API", baseUrl: "https://api.aimlapi.com/v1" });
+  expect(presetForUrl("https://API.aimlapi.com/v1/")?.key).toBe("aimlapi");
+  expect(brandMarks.aimlapi?.title).toBe("AI/ML API");
+});
+
 test("Morph models missing from the catalog are priced as the model they extend", () => {
   const kimi = { input: 1.324, cachedInput: 0.326, output: 9 };
   const fast = { input: 6, cachedInput: 0.6, output: 22.5 };

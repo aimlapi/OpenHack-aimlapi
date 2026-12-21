@@ -152,16 +152,26 @@ async function morphModels(key: string | undefined, request: NonNullable<ModelLi
   });
 }
 
+/** AI/ML API's host; its model list is public and covers every model type. */
+const AIMLAPI_HOST = "api.aimlapi.com";
+
+function endpointHost(endpoint: CustomEndpoint): string {
+  try { return new URL(endpoint.baseUrl).hostname.toLowerCase(); } catch { return ""; }
+}
+
 /** GET {baseUrl}/models on the custom endpoint (OpenAI's list shape). */
 /**
  * Some providers list their models to anyone, so a working model list does not prove the key.
- * Those that have a key-check endpoint are asked directly (OpenRouter: GET /key, 401 for a bad key).
+ * Those that have a key-check endpoint are asked directly (OpenRouter: GET /key,
+ * AI/ML API: GET /v1/billing/balance; both 401 for a bad key).
  */
 export async function checkEndpointKey(endpoint: CustomEndpoint, key: string, request: NonNullable<ModelListOptions["request"]> = fetch): Promise<void> {
-  let host = "";
-  try { host = new URL(endpoint.baseUrl).hostname.toLowerCase(); } catch { return; }
-  if (host !== "openrouter.ai" && !host.endsWith(".openrouter.ai")) return;
-  const response = await request(`${endpoint.baseUrl.replace(/\/$/, "")}/key`, { headers: { Authorization: `Bearer ${key}` }, redirect: "error", signal: AbortSignal.timeout(20_000) })
+  const host = endpointHost(endpoint);
+  const url = host === "openrouter.ai" || host.endsWith(".openrouter.ai") ? `${endpoint.baseUrl.replace(/\/$/, "")}/key`
+    : host === AIMLAPI_HOST ? `https://${AIMLAPI_HOST}/v1/billing/balance`
+    : undefined;
+  if (!url) return;
+  const response = await request(url, { headers: { Authorization: `Bearer ${key}` }, redirect: "error", signal: AbortSignal.timeout(20_000) })
     .catch(() => undefined);
   if (!response) return; // unreachable now: the model list already reached it, so don't block on this
   await response.body?.cancel().catch(() => {});
@@ -172,14 +182,40 @@ async function customModels(endpoint: CustomEndpoint | undefined, key: string | 
   if (!endpoint) throw new Error("Set up the custom endpoint to list its models.");
   if (endpoint.auth !== "none" && !key) throw new Error(`Add the API key for ${endpoint.name} to list its models.`);
   const send = endpointRequest(endpoint, request);
-  const response = await send(`${endpoint.baseUrl.replace(/\/$/, "")}/models`, { headers: { Authorization: `Bearer ${key ?? ""}` }, redirect: "error", signal })
+  // AI/ML API names each model's type and capabilities only with include=all.
+  const query = endpointHost(endpoint) === AIMLAPI_HOST ? "?include=all" : "";
+  const response = await send(`${endpoint.baseUrl.replace(/\/$/, "")}/models${query}`, { headers: { Authorization: `Bearer ${key ?? ""}` }, redirect: "error", signal })
     .catch(() => { throw new Error(`${endpoint.name} could not be reached. Check the URL.`); });
   // A 403 on the list is not proof the key is bad: some endpoints serve models but deny listing them.
   if (!response.ok) { await response.body?.cancel().catch(() => {});
     throw (response.status === 401 ? new KeyRejectedError(`${endpoint.name} rejected the API key.`) : new Error(`${endpoint.name} could not list models (HTTP ${response.status}). Type the model ID instead.`)); }
   const body = z.object({ data: z.array(z.object({ id: z.string() }).passthrough()) }).safeParse(await readJsonLimited(response, MAX_LIST_BYTES).catch(() => null));
   if (!body.success) throw new Error(`${endpoint.name} did not return a model list. Type the model ID instead.`);
+  if (endpointHost(endpoint) === AIMLAPI_HOST) return aimlapiChatModels(body.data.data);
   return body.data.data.map(model => ({ id: model.id, label: model.id })).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * AI/ML API lists image, video, speech and embedding models next to chat ones.
+ * Keep the Chat Completions models that take tools (scans and pentests need
+ * them), named as the catalog names them. An entry without a type is kept.
+ */
+function aimlapiChatModels(models: Array<{ id: string } & Record<string, unknown>>): ProviderModel[] {
+  const entry = z.object({
+    type: z.string().optional(),
+    capabilities: z.array(z.string()).optional(),
+    info: z.object({ name: z.string().optional() }).passthrough().optional(),
+  }).passthrough();
+  const seen = new Set<string>();
+  return models.flatMap(model => {
+    const parsed = entry.safeParse(model);
+    const info = parsed.success ? parsed.data : {};
+    if (seen.has(model.id)) return [];
+    if (info.type !== undefined && info.type !== "openai/chat-completions") return [];
+    if (info.capabilities && !info.capabilities.includes("tools")) return [];
+    seen.add(model.id);
+    return [{ id: model.id, label: info.info?.name ?? model.id }];
+  }).sort((a, b) => a.label.localeCompare(b.label));
 }
 
 async function inTempDirectory<T>(run: (cwd: string) => Promise<T>): Promise<T> {
